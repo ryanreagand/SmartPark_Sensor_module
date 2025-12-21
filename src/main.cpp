@@ -4,137 +4,120 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <HardwareSerial.h> 
-
-VL53L0X tofSensor;
+#define OLED_RESET -1
+#define SDA_PIN 8
+#define SCL_PIN 9
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 32
-#define OLED_RESET -1
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-
-// ===== PIN DEFINITIONS (ESP32-C3 Supermini) =====
-// RS485 Pins
-#define RX_PIN 20   // MAX485 RO
-#define TX_PIN 21   // MAX485 DI
-#define DE_PIN 10   // MAX485 DE/RE (Safe on C3)
-
-// LED Output Pins (MOSFET Drivers)
-#define RED_LED_PIN   0  // Occupied
-#define GREEN_LED_PIN 1  // Vacant
-
-// Sensors & Inputs
-#define OUT_PIN 4   // LD2410 Radar OUT
-#define SDA_PIN 8   // I2C
-#define SCL_PIN 9   // I2C
-#define CLK_PIN 5   // Encoder
-#define DT_PIN  6   // Encoder
-#define SW_PIN  7   // Encoder Button
-#define TRIG_PIN 2  // Ultrasonic
-#define ECHO_PIN 3  // Ultrasonic
-
-// Thresholds and timing
-#define TOF_THRESHOLD 750        // mm
-#define ULTRASONIC_THRESHOLD 750 // mm
-#define VERIFICATION_CHECKS 5
-#define MIN_DELAY 1000
-#define MAX_DELAY 2000
-#define ULTRASONIC_TIMEOUT 30000
-#define MIN_VALID_DISTANCE 20
-#define MAX_VALID_DISTANCE 4000
+#define RX_PIN 20
+#define TX_PIN 21
+#define DE_PIN 10
+#define RED_LED_PIN 0
+#define GREEN_LED_PIN 1
+#define CLK_PIN 5
+#define DT_PIN 6
+#define SW_PIN 7
+#define TRIGGER_PIN 2
+#define ECHO_PIN 3
+#define OUTPUT_PIN 4
+#define TOFTRESHOLD 1000
+#define ULTRASONIC_TRESHOLD 1000
+#define ULTRASONIC_TIMEOUT 15000
+#define RADAR_DEBOUNCE 2000
 #define BUTTON_DEBOUNCE 50
-#define RADAR_DEBOUNCE_TIME 3000
-
-// RS485 Configuration
-#define RS485_BAUD 9600
-#define RECEIVE_MODE LOW
-#define TRANSMIT_MODE HIGH
-
-// Spot ID configuration
-char spotID[5] = "A10 "; 
-bool setupComplete = false;
-int editPosition = 0;
-int charIndex = 0;
-const char charSet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ";
-const int charSetSize = 37;
-
-// Sensor status
-bool tofInitialized = false;
-bool ultrasonicInitialized = false;
-
-// Occupancy status
-bool OCCUPIED = false;
-
-// Timing variables
-volatile int lastCLK = HIGH;
-volatile unsigned long lastEncoderTime = 0;
-unsigned long lastButtonPress = 0;
-bool lastButtonState = HIGH;
-unsigned long lastRadarDetection = 0;
-
-// RS485 Serial
+VL53L0X sensor;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 HardwareSerial RS485Serial(1);
 
-// ===== FUNCTION PROTOTYPES =====
-void displaySpotID();
-void displaySetupMode();
-int findCharIndex(char c);
-void checkSetupButton();
-void readSetupEncoder();
-bool verifyWithToF();
-long readUltrasonic();
-bool verifyWithUltrasonic();
-void setRS485Mode(bool mode);
-void handleRS485Communication();
-void sendRS485Response();
-void updateStatusLEDs();
+char spotID[5] = "    "; 
+bool setupComplete = false;
+int editpos = 0;
+int charindex = 0;
+const char charSet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ";
+int charsetsize = 37;
 
-// ===== LED CONTROL FUNCTION =====
-void updateStatusLEDs() {
-  if (OCCUPIED) {
-    digitalWrite(RED_LED_PIN, HIGH);   // Turn RED ON
-    digitalWrite(GREEN_LED_PIN, LOW);  // Turn GREEN OFF
-  } else {
-    digitalWrite(RED_LED_PIN, LOW);    // Turn RED OFF
-    digitalWrite(GREEN_LED_PIN, HIGH); // Turn GREEN ON
-  }
+bool tofinit = false;
+bool ultrasonicinit = false;
+bool OCCUPIED = false;
+bool lastOccupiedState = false;
+
+volatile int lastCLK = HIGH;
+bool lastButtonState = HIGH;
+unsigned long lastButtonPress = 0;
+volatile unsigned long lastEncodeTime = 0;
+unsigned long lastRadarDetection = 0;
+String inputBuffer = "";
+void updateLED() {
+  digitalWrite(RED_LED_PIN, OCCUPIED ? HIGH : LOW);
+  digitalWrite(GREEN_LED_PIN, OCCUPIED ? LOW : HIGH);
 }
 
-// ===== RS485 FUNCTIONS =====
-void setRS485Mode(bool mode) {
+void setRS485(bool mode) {
   digitalWrite(DE_PIN, mode);
-  delayMicroseconds(50); 
+  if (mode == HIGH) delayMicroseconds(50);
 }
 
-void sendRS485Response() {
+void sendRS485() {
   String currentID = String(spotID);
   currentID.trim();
   String response = currentID + ":" + (OCCUPIED ? "OCCUPIED" : "VACANT");
   
-  setRS485Mode(TRANSMIT_MODE);
+  setRS485(HIGH);
   RS485Serial.println(response);
   RS485Serial.flush(); 
-  setRS485Mode(RECEIVE_MODE);
+  setRS485(LOW);
 }
 
-void handleRS485Communication() {
-  if (RS485Serial.available()) {
-    String received = RS485Serial.readStringUntil('\n');
-    received.trim(); 
-    String myCurrentID = String(spotID);
-    myCurrentID.trim();
-
-    if (received.equals(myCurrentID)) {
-      sendRS485Response();
+void handleRS485() {
+  while (RS485Serial.available()) {
+    char c = (char)RS485Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuffer.length() > 0) {
+        String myID = String(spotID);
+        myID.trim();
+        inputBuffer.trim();
+        if (inputBuffer.equals(myID)) {
+          sendRS485();
+        }
+        inputBuffer = "";
+      }
+    } else {
+      inputBuffer += c;
+      if (inputBuffer.length() > 10) inputBuffer = "";
     }
   }
 }
 
-// ===== UTILITY & DISPLAY =====
+long readUltrasonic() {
+  digitalWrite(TRIGGER_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIGGER_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIGGER_PIN, LOW);
+  
+  long duration = pulseIn(ECHO_PIN, HIGH, ULTRASONIC_TIMEOUT);
+  if (duration == 0) return 9999; 
+  return (duration * 0.343) / 2;
+}
+
+bool fastVerify() {
+  int votes = 0;
+  if (tofinit) {
+    uint16_t dist = sensor.readRangeSingleMillimeters();
+    if (!sensor.timeoutOccurred() && dist < TOFTRESHOLD) votes++;
+  }
+  if (ultrasonicinit) {
+    if (readUltrasonic() < ULTRASONIC_TRESHOLD) votes++;
+  }
+  return (votes > 0); 
+}
+
 int findCharIndex(char c) {
-  for (int i = 0; i < charSetSize; i++) if (charSet[i] == c) return i;
+  for (int i = 0; i < charsetsize; i++) if (charSet[i] == c) return i;
   return 0;
 }
 
-void displaySpotID() {
+void displayspot() {
   display.clearDisplay();
   display.setTextSize(3);
   display.setTextColor(SSD1306_WHITE);
@@ -146,13 +129,14 @@ void displaySpotID() {
 void displaySetupMode() {
   display.clearDisplay();
   display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
   display.setCursor(15, 0);
   display.println("SET SPOT ID");
   display.setTextSize(3);
   display.setCursor(20, 10);
   for (int i = 0; i < 4; i++) {
-    if (i == editPosition) {
-      display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
+    if (i == editpos) {
+      display.setTextColor(SSD1306_BLACK, SSD1306_WHITE); // Highlighted
       display.print(spotID[i]);
       display.setTextColor(SSD1306_WHITE);
     } else {
@@ -162,13 +146,32 @@ void displaySetupMode() {
   display.display();
 }
 
+void readSetupEncoder() {
+  int currentCLK = digitalRead(CLK_PIN);
+  if (currentCLK != lastCLK && currentCLK == LOW) {
+    if (millis() - lastEncodeTime > 5) {
+      if (digitalRead(DT_PIN) == HIGH) {
+        charindex++;
+        if (charindex >= charsetsize) charindex = 0;
+      } else {
+        charindex--;
+        if (charindex < 0) charindex = charsetsize - 1;
+      }
+      spotID[editpos] = charSet[charindex];
+      displaySetupMode();
+      lastEncodeTime = millis();
+    }
+  }
+  lastCLK = currentCLK;
+}
+
 void checkSetupButton() {
   bool currentButtonState = digitalRead(SW_PIN);
   if (currentButtonState == LOW && lastButtonState == HIGH) {
     if (millis() - lastButtonPress > BUTTON_DEBOUNCE) {
       lastButtonPress = millis();
-      editPosition++;
-      if (editPosition >= 4) {
+      editpos++;
+      if (editpos >= 4) {
         setupComplete = true;
         display.clearDisplay();
         display.setTextSize(2);
@@ -176,162 +179,73 @@ void checkSetupButton() {
         display.println("SAVED!");
         display.display();
         delay(1000);
-        return;
       } else {
-        charIndex = findCharIndex(spotID[editPosition]);
+        charindex = findCharIndex(spotID[editpos]);
         displaySetupMode();
       }
       while(digitalRead(SW_PIN) == LOW) delay(10);
-      return;
     }
   }
   lastButtonState = currentButtonState;
 }
 
-void readSetupEncoder() {
-  int currentCLK = digitalRead(CLK_PIN);
-  if (currentCLK != lastCLK && currentCLK == LOW) {
-    if (millis() - lastEncoderTime > 5) {
-      int dtValue = digitalRead(DT_PIN);
-      if (dtValue == HIGH) {
-        charIndex++;
-        if (charIndex >= charSetSize) charIndex = 0;
-      } else {
-        charIndex--;
-        if (charIndex < 0) charIndex = charSetSize - 1;
-      }
-      spotID[editPosition] = charSet[charIndex];
-      displaySetupMode();
-      lastEncoderTime = millis();
-    }
-  }
-  lastCLK = currentCLK;
-}
+// ===== MAIN PROGRAM =====
 
-// ===== SENSOR FUNCTIONS =====
-long readUltrasonic() {
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(5);
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-  long duration = pulseIn(ECHO_PIN, HIGH, ULTRASONIC_TIMEOUT);
-  if (duration == 0) return -1;
-  long distance = (duration * 343L) / 2000L;
-  if (distance < MIN_VALID_DISTANCE || distance > MAX_VALID_DISTANCE) return -1;
-  return distance;
-}
-
-bool verifyWithUltrasonic() {
-  if (!ultrasonicInitialized) return false;
-  int validReadings = 0;
-  int detectedCount = 0;
-  for (int i = 0; i < VERIFICATION_CHECKS; i++) {
-    long distance = readUltrasonic();
-    if (distance != -1) {
-      validReadings++;
-      if (distance < ULTRASONIC_THRESHOLD) detectedCount++;
-    }
-    delay(50);
-  }
-  return (validReadings >= 3 && detectedCount >= (validReadings - 1));
-}
-
-bool verifyWithToF() {
-  if (!tofInitialized) return false;
-  int validReadings = 0;
-  int detectedCount = 0;
-  for (int i = 0; i < VERIFICATION_CHECKS; i++) {
-    uint16_t distance = tofSensor.readRangeSingleMillimeters();
-    if (!tofSensor.timeoutOccurred()) {
-      validReadings++;
-      if (distance < TOF_THRESHOLD) detectedCount++;
-    }
-    delay(50);
-  }
-  return (validReadings >= 3 && detectedCount >= (validReadings - 1));
-}
-
-// ===== SETUP =====
 void setup() {
   Serial.begin(115200);
-  delay(1000);
+  Wire.begin(SDA_PIN, SCL_PIN);
+  RS485Serial.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
   
-  // RS485 Setup
   pinMode(DE_PIN, OUTPUT);
-  setRS485Mode(RECEIVE_MODE);
-  RS485Serial.begin(RS485_BAUD, SERIAL_8N1, RX_PIN, TX_PIN);
-
-  // LED Setup
+  setRS485(LOW);
+  
   pinMode(RED_LED_PIN, OUTPUT);
   pinMode(GREEN_LED_PIN, OUTPUT);
-  digitalWrite(RED_LED_PIN, LOW);
-  digitalWrite(GREEN_LED_PIN, HIGH); // Default to Green (Vacant)
-
-  // Pin Config
-  pinMode(OUT_PIN, INPUT);
+  pinMode(OUTPUT_PIN, INPUT);
+  pinMode(TRIGGER_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
   pinMode(CLK_PIN, INPUT_PULLUP);
   pinMode(DT_PIN, INPUT_PULLUP);
   pinMode(SW_PIN, INPUT_PULLUP);
-  pinMode(TRIG_PIN, OUTPUT);
-  pinMode(ECHO_PIN, INPUT);
-  digitalWrite(TRIG_PIN, LOW);
-  
-  Wire.begin(SDA_PIN, SCL_PIN);
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println("Display failed");
-    for(;;);
-  }
 
-  // Configuration Loop
-  setupComplete = false;
+  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
   displaySetupMode();
   while (!setupComplete) {
-    checkSetupButton();
     readSetupEncoder();
-    delay(1);
+    checkSetupButton();
   }
+  sensor.setTimeout(200);
+  if (sensor.init()) {
+    sensor.setMeasurementTimingBudget(50000);
+    tofinit = true;
+  }
+  if (readUltrasonic() < 4000) ultrasonicinit = true;
 
-  // Sensor Init
-  if (readUltrasonic() > 0) ultrasonicInitialized = true;
-  tofSensor.setTimeout(500);
-  if (tofSensor.init()) {
-    tofSensor.setMeasurementTimingBudget(200000);
-    tofInitialized = true;
-  }
-  
-  displaySpotID();
-  Serial.println("System Ready. IDs: " + String(spotID));
+  displayspot();
+  updateLED();
 }
 
-// ===== MAIN LOOP =====
 void loop() {
-  // 1. Handle Communications
-  handleRS485Communication();
-  
-  // 2. Handle Logic
-  if (digitalRead(OUT_PIN) == HIGH) {
-    // Radar detects PRESENCE
-    if (millis() - lastRadarDetection > RADAR_DEBOUNCE_TIME) {
-      Serial.println("Radar Motion Detected - Verifying...");
-      bool occupiedResult = false;
-      
-      // Check Distance Sensors to confirm it's a car
-      if (tofInitialized && verifyWithToF()) occupiedResult = true;
-      if (ultrasonicInitialized && verifyWithUltrasonic()) occupiedResult = true;
-      
-      OCCUPIED = occupiedResult;
+  handleRS485();
+  static unsigned long lastLogicCheck = 0;
+  if (millis() - lastLogicCheck > 500) {
+    lastLogicCheck = millis();
+
+    bool radarActive = (digitalRead(OUTPUT_PIN) == HIGH);
+
+    if (radarActive) {
+      OCCUPIED = fastVerify();
       lastRadarDetection = millis();
+    } else {
+      if (millis() - lastRadarDetection > RADAR_DEBOUNCE) {
+        OCCUPIED = false;
+      }
     }
-  } 
-  else {
-    // Radar detects NOTHING (Car has left)
-    if (OCCUPIED == true) {
-      Serial.println("Radar Clear - Setting VACANT");
-      OCCUPIED = false; 
+    if (OCCUPIED != lastOccupiedState) {
+      updateLED();
+      displayspot(); 
+      lastOccupiedState = OCCUPIED;
+      Serial.println(OCCUPIED ? "Status: OCCUPIED" : "Status: VACANT");
     }
   }
-
-  // 3. Update LEDs based on Status
-  updateStatusLEDs();
 }
